@@ -12,13 +12,15 @@ from datetime import datetime
 import numpy as np
 import requests
 import streamlit as st
-from PIL import ExifTags, Image, ImageChops, ImageEnhance
+from PIL import ExifTags, Image, ImageChops, ImageEnhance, ImageFilter
 
 from db import (
     init_db, signup, login, set_password, delete_account,
     add_history, get_history, delete_history,
     count_usage, log_usage,
 )
+from hairstyle import analyze_face, SHAPE_INFO, STYLE_DB
+from report_pdf import build_pdf
 
 # ------------------------------------------------------------------
 # SETTINGS
@@ -32,7 +34,7 @@ REAL_T = 0.35
 SESSION_TIMEOUT = 30 * 60
 MAX_UPLOAD_MB = 5
 MAX_PIXELS = 25_000_000
-LIMITS_PER_HOUR = {"detect": 30, "gemini": 10, "serp": 10}
+LIMITS_PER_HOUR = {"detect": 30, "gemini": 10, "serp": 10, "hair": 30}
 Image.MAX_IMAGE_PIXELS = MAX_PIXELS
 
 st.set_page_config(page_title="Deepfake Hunter 2.0", page_icon="🕵️",
@@ -236,6 +238,27 @@ def ela(img, quality=90):
     return vis, round(float(arr.mean()), 2)
 
 
+def ela_overlay(img, quality=90):
+    """Colour heatmap of ELA differences, blended over the image."""
+    src = img.copy()
+    src.thumbnail((1024, 1024))
+    buf = io.BytesIO()
+    src.save(buf, "JPEG", quality=quality)
+    buf.seek(0)
+    diff = ImageChops.difference(src, Image.open(buf).convert("RGB"))
+    mag = np.asarray(diff, dtype=np.float32).mean(axis=2)
+    mag = (mag / (float(mag.max()) or 1.0) * 255).astype(np.uint8)
+    t = np.asarray(Image.fromarray(mag).filter(ImageFilter.GaussianBlur(6)), dtype=np.float32) / 255.0
+    t = np.clip(t / (float(t.max()) or 1.0), 0, 1)
+    r = np.clip(1.5 - np.abs(4 * t - 3), 0, 1)
+    g = np.clip(1.5 - np.abs(4 * t - 2), 0, 1)
+    b = np.clip(1.5 - np.abs(4 * t - 1), 0, 1)
+    heat = np.stack([r, g, b], axis=-1) * 255
+    alpha = (0.20 + 0.55 * t)[..., None]
+    out = np.asarray(src, dtype=np.float32) * (1 - alpha) + heat * alpha
+    return Image.fromarray(out.clip(0, 255).astype(np.uint8))
+
+
 def build_signals(img, exif):
     s = []
     w, h = img.size
@@ -352,7 +375,7 @@ def hero(sub):
     <div class="hero"><h1>🕵️ Deepfake Hunter 2.0</h1><p>{sub}</p>
     <div class="chips"><span class="chip">🧠 AI Detector</span><span class="chip">🔬 Forensics</span>
     <span class="chip">🤖 Gemini 2nd Opinion</span><span class="chip">🔒 Secure Login</span>
-    <span class="chip">📊 Dashboard</span></div></div>"""), unsafe_allow_html=True)
+    <span class="chip">💇 Hair Style AI</span><span class="chip">📊 Dashboard</span></div></div>"""), unsafe_allow_html=True)
 
 
 def verdict_card(scan):
@@ -437,7 +460,7 @@ with st.sidebar:
     st.markdown(H(f"""<div class="user"><div class="avatar">{esc(user['username'][:1].upper(), 1)}</div>
     <div><b>{esc(user['username'], 30)}</b><span>{esc(user['email'], 60)}</span></div></div>"""), unsafe_allow_html=True)
     st.markdown("**Hourly Usage**")
-    for action, label in (("detect", "Scans"), ("gemini", "Gemini"), ("serp", "Online trace")):
+    for action, label in (("detect", "Scans"), ("gemini", "Gemini"), ("serp", "Online trace"), ("hair", "Hair Style")):
         used = count_usage(user["id"], action)
         lim = LIMITS_PER_HOUR[action]
         st.progress(min(used / lim, 1.0), text=f"{label}: {used}/{lim}")
@@ -451,7 +474,7 @@ with st.sidebar:
 # MAIN
 # ------------------------------------------------------------------
 hero(f"Welcome, {esc(user['username'], 30)}. Upload an image to start an automatic scan.")
-tab_scan, tab_dash, tab_hist, tab_acc = st.tabs(["🔍 Scan", "📊 Dashboard", "🕘 History", "⚙️ Account"])
+tab_scan, tab_hair, tab_dash, tab_hist, tab_acc = st.tabs(["🔍 Scan", "💇 Hair Style", "📊 Dashboard", "🕘 History", "⚙️ Account"])
 
 # ============================ SCAN ============================
 with tab_scan:
@@ -497,8 +520,16 @@ with tab_scan:
                     top = max(scan["preds"], key=lambda p: p["score"])
                     m3.markdown(stat("Model confidence", f"{round(top['score'] * 100)}%", "#00e5ff"), unsafe_allow_html=True)
                     st.write("")
-                    st.download_button("📄 Download Report", report_text(user, scan),
+                    d1, d2 = st.columns(2)
+                    d1.download_button("📄 Report (TXT)", report_text(user, scan),
                                        file_name="deepfake_report.txt", width="stretch")
+                    try:
+                        pdf_bytes = build_pdf(user, scan, img, ela_overlay(img))
+                        d2.download_button("📑 Report (PDF)", pdf_bytes, file_name="deepfake_report.pdf",
+                                           mime="application/pdf", width="stretch")
+                    except Exception as e:
+                        print("PDF error:", e)
+                        d2.caption("PDF report is unavailable right now.")
 
                 st.write("")
                 t1, t2, t3, t4 = st.tabs(["🔬 Forensics", "🧾 Metadata", "🤖 Gemini Second Opinion", "🌐 Online Trace"])
@@ -508,6 +539,8 @@ with tab_scan:
                     with a:
                         st.markdown("**ELA Heatmap** (Error Level Analysis)")
                         st.image(scan["ela_img"], width="stretch")
+                        st.markdown("**Heat overlay** (hot colours = stronger differences)")
+                        st.image(ela_overlay(img), width="stretch")
                         st.caption(f"Average ELA level: {scan['ela_mean']}. Bright, distinct regions can indicate different compression levels, which may suggest editing. This is an indicator, not proof.")
                     with b:
                         st.markdown("**Indicators**")
@@ -558,6 +591,69 @@ with tab_scan:
                                         st.markdown(f"- [{clean_text(m.get('title', 'Link'))}]({link}) — {clean_text(m.get('source', ''), 50)}")
 
                 st.caption("⚠️ No AI detector is 100% accurate. Treat this result as an indication, not final proof.")
+
+# =========================== HAIR STYLE ===========================
+with tab_hair:
+    st.markdown("### 💇 Hair Style AI")
+    st.caption("Upload a clear, front-facing photo. The AI measures your face shape and suggests hairstyles that suit it. "
+               "Your photo is analysed in memory and is not saved.")
+    gender = st.radio("Show styles for", ["Men", "Women"], horizontal=True, key="hair_gender")
+    hup = st.file_uploader("📤 Upload a front-facing photo (JPG, PNG, or WEBP)",
+                           type=["jpg", "jpeg", "png", "webp"], key="hair_upload")
+    if hup:
+        himg, _, herr = load_safe_image(hup)
+        if herr:
+            st.error(herr)
+        else:
+            hkey = hashlib.sha256(hup.getvalue()).hexdigest()
+            hres = st.session_state.get("hair_res")
+            if not hres or hres["key"] != hkey:
+                hres = None
+                if not check_limit(user["id"], "hair"):
+                    st.error("Your hourly Hair Style limit has been reached. Please try again later.")
+                else:
+                    with st.spinner("Analysing your face shape..."):
+                        out, herr2 = analyze_face(himg)
+                    log_usage(user["id"], "hair")
+                    if herr2:
+                        st.error(herr2)
+                    else:
+                        hres = {"key": hkey, **out}
+                        st.session_state.hair_res = hres
+            if hres:
+                shape = hres["shape"]
+                hl, hr = st.columns([1, 1.3], gap="large")
+                with hl:
+                    st.image(hres["annotated"], caption="Measurements used: forehead, cheekbones, jaw, and face length", width="stretch")
+                with hr:
+                    st.markdown(H(f"""<div class="vcard" style="border-left:6px solid #b388ff">
+                      <div style="flex:1"><p class="vsub">Your face shape</p>
+                      <p class="vtitle" style="color:#b388ff">{esc(shape, 20)}</p>
+                      <p class="vsub">{esc(SHAPE_INFO[shape], 250)}</p></div></div>"""), unsafe_allow_html=True)
+                    st.write("")
+                    rt = hres["ratios"]
+                    k1, k2, k3 = st.columns(3)
+                    k1.markdown(stat("Length / width", f"{rt['length_width']:.2f}", "#ffb300"), unsafe_allow_html=True)
+                    k2.markdown(stat("Jaw / cheeks", f"{rt['jaw_cheek']:.2f}", "#00e676"), unsafe_allow_html=True)
+                    k3.markdown(stat("Forehead / cheeks", f"{rt['forehead_cheek']:.2f}", "#00e5ff"), unsafe_allow_html=True)
+                    for w in hres["warnings"]:
+                        st.warning(w)
+                st.write("")
+                st.markdown(f"**Recommended hairstyles for {gender.lower()} with a {shape.lower()} face**")
+                sc = st.columns(2)
+                for i, (name, why) in enumerate(STYLE_DB[shape][gender]):
+                    sc[i % 2].markdown(H(f'<div class="glass"><h4>✂️ {esc(name, 60)}</h4><span class="muted">{esc(why, 200)}</span></div>'),
+                                       unsafe_allow_html=True)
+                st.info("Better to avoid: " + STYLE_DB[shape]["avoid"])
+                st.caption("⚠️ This is a guide based on facial proportions. Hair type, density, and personal taste matter too, so ask your barber or stylist.")
+    else:
+        c1, c2, c3 = st.columns(3)
+        for col, ic, t, d in (
+            (c1, "1️⃣", "Upload", "Choose a clear front-facing photo."),
+            (c2, "2️⃣", "Face Analysis", "468 face points are measured automatically."),
+            (c3, "3️⃣", "Get Styles", "See your face shape and matching hairstyles."),
+        ):
+            col.markdown(H(f'<div class="glass"><h4>{ic} {t}</h4><span class="muted">{d}</span></div>'), unsafe_allow_html=True)
 
 # =========================== DASHBOARD ===========================
 with tab_dash:
